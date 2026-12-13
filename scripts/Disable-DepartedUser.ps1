@@ -24,39 +24,59 @@ param(
 )
 
 Connect-MgGraph -Scopes "User.ReadWrite.All","Directory.AccessAsUser.All" -NoWelcome
-$user = Get-MgUser -UserId $UserPrincipalName -ErrorAction Stop
+try {
+    $user = Get-MgUser -UserId $UserPrincipalName -ErrorAction Stop
+    $completed = @()
 
-# 1) Block sign-in immediately.
-if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Block sign-in")) {
-    Update-MgUser -UserId $user.Id -AccountEnabled:$false
-}
-
-# 2) Revoke all active sessions/refresh tokens (forces re-auth everywhere = locked out).
-if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Revoke sessions")) {
-    Revoke-MgUserSignInSession -UserId $user.Id | Out-Null
-}
-
-# 3) Reset to a random password the departing user won't know.
-if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Reset password")) {
-    $rand = -join ((33..126) | Get-Random -Count 20 | ForEach-Object {[char]$_})
-    Update-MgUser -UserId $user.Id -PasswordProfile @{ Password = $rand; ForceChangePasswordNextSignIn = $true }
-}
-
-# 4) (Optional) convert the mailbox to shared so the team keeps the email, no license needed.
-if ($ConvertToShared) {
-    Import-Module ExchangeOnlineManagement -ErrorAction Stop
-    Connect-ExchangeOnline -ShowBanner:$false
-    if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Convert mailbox to shared")) {
-        Set-Mailbox -Identity $UserPrincipalName -Type Shared
+    # 1) Block sign-in immediately.
+    if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Block sign-in")) {
+        Update-MgUser -UserId $user.Id -AccountEnabled:$false -Confirm:$false -ErrorAction Stop
+        $completed += "sign-in blocked"
     }
-    Disconnect-ExchangeOnline -Confirm:$false
-}
 
-# 5) Remove all assigned licenses.
-if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Remove licenses")) {
-    $skus = (Get-MgUserLicenseDetail -UserId $user.Id).SkuId
-    if ($skus) { Set-MgUserLicense -UserId $user.Id -AddLicenses @() -RemoveLicenses $skus | Out-Null }
-}
+    # 2) Revoke all active sessions/refresh tokens (forces re-auth everywhere = locked out).
+    if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Revoke sessions")) {
+        if (Revoke-MgUserSignInSession -UserId $user.Id -Confirm:$false -ErrorAction Stop) {
+            $completed += "sessions revoked"
+        }
+    }
 
-Write-Host "Offboarded $UserPrincipalName (sign-in blocked, sessions revoked, password reset, licenses removed)." -ForegroundColor Green
-Disconnect-MgGraph | Out-Null
+    # 3) Reset to a random password the departing user won't know.
+    if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Reset password")) {
+        $rand = -join ((33..126) | Get-Random -Count 20 | ForEach-Object {[char]$_})
+        Update-MgUser -UserId $user.Id -PasswordProfile @{ Password = $rand; ForceChangePasswordNextSignIn = $true } `
+            -Confirm:$false -ErrorAction Stop
+        $completed += "password reset"
+    }
+
+    # 4) (Optional) convert the mailbox to shared so the team keeps the email, no license needed.
+    if ($ConvertToShared -and $PSCmdlet.ShouldProcess($UserPrincipalName, "Convert mailbox to shared")) {
+        Import-Module ExchangeOnlineManagement -ErrorAction Stop
+        Connect-ExchangeOnline -ShowBanner:$false
+        try {
+            Set-Mailbox -Identity $UserPrincipalName -Type Shared -Confirm:$false -ErrorAction Stop
+            $completed += "mailbox converted to shared"
+        } finally {
+            Disconnect-ExchangeOnline -Confirm:$false
+        }
+    }
+
+    # 5) Remove all assigned licenses.
+    if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Remove licenses")) {
+        $skus = (Get-MgUserLicenseDetail -UserId $user.Id -ErrorAction Stop).SkuId
+        if ($skus) {
+            Set-MgUserLicense -UserId $user.Id -AddLicenses @() -RemoveLicenses $skus -Confirm:$false -ErrorAction Stop | Out-Null
+            $completed += "licenses removed"
+        }
+    }
+
+    if ($WhatIfPreference) {
+        Write-Host "Preview for $UserPrincipalName. No changes were made."
+    } elseif ($completed) {
+        Write-Host "Offboarding steps completed for ${UserPrincipalName}: $($completed -join ', ')." -ForegroundColor Green
+    } else {
+        Write-Host "No offboarding changes were made for $UserPrincipalName."
+    }
+} finally {
+    Disconnect-MgGraph | Out-Null
+}

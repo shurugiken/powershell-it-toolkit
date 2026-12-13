@@ -261,24 +261,6 @@ Describe "New-EmployeeOnboarding.ps1 - helper logic" {
         }
     }
 
-    Context "Temporary password generation" {
-        It "generates a 14-character password" {
-            $tempPassword = -join ((48..57)+(65..90)+(97..122) | Get-Random -Count 14 | ForEach-Object {[char]$_})
-            $tempPassword.Length | Should -Be 14
-        }
-
-        It "generates a password from alphanumeric characters only" {
-            $tempPassword = -join ((48..57)+(65..90)+(97..122) | Get-Random -Count 14 | ForEach-Object {[char]$_})
-            $tempPassword | Should -Match '^[A-Za-z0-9]{14}$'
-        }
-
-        It "generates different passwords on successive calls" {
-            $a = -join ((48..57)+(65..90)+(97..122) | Get-Random -Count 14 | ForEach-Object {[char]$_})
-            $b = -join ((48..57)+(65..90)+(97..122) | Get-Random -Count 14 | ForEach-Object {[char]$_})
-            $a | Should -Not -Be $b
-        }
-    }
-
     Context "Onboarding summary object shape" {
         It "produces an object with all expected properties" {
             $DisplayName       = "Jane Doe"
@@ -287,7 +269,6 @@ Describe "New-EmployeeOnboarding.ps1 - helper logic" {
             $JobTitle          = "Staff Accountant"
             $LicenseSku        = "ENTERPRISEPACK"
             $Groups            = @("Accounting", "All-Staff")
-            $tempPassword      = "TestPassword12"
 
             $obj = [pscustomobject]@{
                 Name         = $DisplayName
@@ -296,7 +277,6 @@ Describe "New-EmployeeOnboarding.ps1 - helper logic" {
                 Title        = $JobTitle
                 License      = $LicenseSku
                 Groups       = ($Groups -join ", ")
-                TempPassword = $tempPassword
                 MustReset    = $true
             }
 
@@ -328,6 +308,7 @@ Describe "New-EmployeeOnboarding.ps1 - helper logic" {
             function global:Connect-MgGraph    { param([string[]]$Scopes, [switch]$NoWelcome) }
             function global:Disconnect-MgGraph { return $null }
             function global:New-MgUser {
+                [CmdletBinding(SupportsShouldProcess)]
                 param(
                     [string]$DisplayName, [string]$UserPrincipalName, [string]$MailNickname,
                     [switch]$AccountEnabled, [string]$Department, [string]$JobTitle,
@@ -365,6 +346,67 @@ Describe "New-EmployeeOnboarding.ps1 - helper logic" {
                 -PasswordProfile @{ Password = "Temp1234567890"; ForceChangePasswordNextSignIn = $true }
             $result.DisplayName | Should -Be "Test User"
             $result.Id          | Should -Be "mock-user-id-001"
+        }
+
+        It "requires a secure password and keeps it out of the ticket and every stream" {
+            $path = Join-Path $ScriptRoot 'scripts/New-EmployeeOnboarding.ps1'
+            $parameter = (Get-Command $path).Parameters['InitialPassword']
+            $parameter.ParameterType | Should -Be ([securestring])
+            ($parameter.Attributes | Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] }).Mandatory |
+                Should -BeTrue
+
+            $plain = 'test-password-not-real-"\/'
+            $password = ConvertTo-SecureString $plain -AsPlainText -Force
+            Mock New-MgUser {
+                Write-Warning $PasswordProfile.Password
+                Write-Information $PasswordProfile.Password -InformationAction Continue
+                Write-Host $PasswordProfile.Password
+                Write-Verbose $PasswordProfile.Password -Verbose
+                $DebugPreference = 'Continue'
+                Write-Debug $PasswordProfile.Password
+                [pscustomobject]@{ Id = 'mock-user-id-001' }
+            }
+            Mock Get-Random { throw 'Onboarding must use the supplied password.' }
+
+            $output = (& $path -DisplayName 'Test User' -UserPrincipalName 'test@example.com' -InitialPassword $password *>&1 |
+                Out-String -Width 4096)
+            Should -Invoke New-MgUser -Exactly -Times 1 -ParameterFilter {
+                $PasswordProfile.Password -ceq $plain -and $PasswordProfile.ForceChangePasswordNextSignIn
+            }
+            Should -Invoke Get-Random -Exactly -Times 0
+            $json = ConvertTo-Json -InputObject $plain -Compress
+            $doubleJson = ConvertTo-Json -InputObject $json.Trim('"') -Compress
+            foreach ($sensitive in @($plain, [uri]::EscapeDataString($plain), $json.Trim('"'), $doubleJson.Trim('"'))) {
+                $output | Should -Not -Match ([regex]::Escape($sensitive))
+            }
+            $output | Should -Not -Match 'TempPassword\s*:'
+            $output | Should -Match 'Give the initial password to the user directly and keep it out of the ticket\.'
+        }
+
+        It "prints a safe error when Graph rejects account creation and disconnect <Label>" -ForEach @(
+            @{ Label = 'succeeds'; DisconnectFails = $false }
+            @{ Label = 'fails'; DisconnectFails = $true }
+        ) {
+            if ($DisconnectFails) {
+                Mock Disconnect-MgGraph { throw 'Test disconnect error' }
+            } else {
+                Mock Disconnect-MgGraph {}
+            }
+            $path = Join-Path $ScriptRoot 'scripts/New-EmployeeOnboarding.ps1'
+            $plain = 'test-password-not-real-"\/'
+            $password = ConvertTo-SecureString $plain -AsPlainText -Force
+            Mock New-MgUser { throw "Graph rejected $($PasswordProfile.Password)" }
+            $output = & {
+                try {
+                    & $path -DisplayName 'Test User' -UserPrincipalName 'test@example.com' -InitialPassword $password
+                } catch {
+                    $_
+                }
+            } *>&1 | Out-String -Width 4096
+            $output | Should -Match ([regex]::Escape('Could not create the user. Check that the user name is not already taken, that you have the Graph permissions, and that the password meets the tenant policy. Then retry.'))
+            $output | Should -Not -Match ([regex]::Escape($plain))
+            $output | Should -Not -Match 'Test disconnect error'
+            Should -Invoke Disconnect-MgGraph -Exactly -Times 1
         }
 
         It "Get-MgSubscribedSku stub returns a SKU with the ENTERPRISEPACK part number" {
@@ -422,13 +464,16 @@ Describe "Disable-DepartedUser.ps1 - helper logic" {
                 return [pscustomobject]@{ Id = 'user-abc-123'; UserPrincipalName = $UserId }
             }
             function global:Update-MgUser             {
+                [CmdletBinding(SupportsShouldProcess)]
                 param([string]$UserId, [switch]$AccountEnabled, [hashtable]$PasswordProfile)
             }
             function global:Revoke-MgUserSignInSession {
+                [CmdletBinding(SupportsShouldProcess)]
                 param([string]$UserId)
-                return $null
+                return $true
             }
             function global:Get-MgUserLicenseDetail   {
+                [CmdletBinding()]
                 param([string]$UserId)
                 return @(
                     [pscustomobject]@{ SkuId = 'mock-sku-1' },
@@ -436,14 +481,22 @@ Describe "Disable-DepartedUser.ps1 - helper logic" {
                 )
             }
             function global:Set-MgUserLicense         {
+                [CmdletBinding(SupportsShouldProcess)]
                 param([string]$UserId, [object[]]$AddLicenses, [object[]]$RemoveLicenses)
                 return $null
+            }
+            function global:Connect-ExchangeOnline { param([switch]$ShowBanner) }
+            function global:Disconnect-ExchangeOnline { param([switch]$Confirm) }
+            function global:Set-Mailbox {
+                [CmdletBinding(SupportsShouldProcess)]
+                param([string]$Identity, [string]$Type)
             }
         }
 
         AfterAll {
             'Connect-MgGraph','Disconnect-MgGraph','Get-MgUser','Update-MgUser',
-            'Revoke-MgUserSignInSession','Get-MgUserLicenseDetail','Set-MgUserLicense' |
+            'Revoke-MgUserSignInSession','Get-MgUserLicenseDetail','Set-MgUserLicense',
+            'Connect-ExchangeOnline','Disconnect-ExchangeOnline','Set-Mailbox' |
             ForEach-Object { Remove-Item -Path "Function:global:$_" -ErrorAction SilentlyContinue }
         }
 
@@ -451,6 +504,105 @@ Describe "Disable-DepartedUser.ps1 - helper logic" {
             $user = Get-MgUser -UserId "jdoe@example.com"
             $user    | Should -Not -BeNullOrEmpty
             $user.Id | Should -Be "user-abc-123"
+        }
+
+        It "reports a preview under WhatIf and makes no changes" {
+            Mock Import-Module {} -ParameterFilter { $Name -eq 'ExchangeOnlineManagement' }
+            Mock Connect-MgGraph {}
+            Mock Disconnect-MgGraph {}
+            Mock Get-MgUser { [pscustomobject]@{ Id = 'user-abc-123' } }
+            Mock Connect-ExchangeOnline {}
+            Mock Update-MgUser {}
+            Mock Revoke-MgUserSignInSession { $true }
+            Mock Set-Mailbox {}
+            Mock Set-MgUserLicense {}
+            $path = Join-Path $ScriptRoot 'scripts/Disable-DepartedUser.ps1'
+            $output = (& $path -UserPrincipalName 'test@example.com' -ConvertToShared -WhatIf *>&1 | Out-String -Width 4096).Trim()
+            $output | Should -Be 'Preview for test@example.com. No changes were made.'
+            Should -Invoke Connect-MgGraph -Exactly -Times 1
+            Should -Invoke Get-MgUser -Exactly -Times 1
+            Should -Invoke Disconnect-MgGraph -Exactly -Times 1
+            Should -Invoke Connect-ExchangeOnline -Exactly -Times 0
+            Should -Invoke Update-MgUser -Exactly -Times 0
+            Should -Invoke Revoke-MgUserSignInSession -Exactly -Times 0
+            Should -Invoke Set-Mailbox -Exactly -Times 0
+            Should -Invoke Set-MgUserLicense -Exactly -Times 0
+        }
+
+        It "lists all five WhatIf steps in the host" {
+            $path = (Join-Path $ScriptRoot 'scripts/Disable-DepartedUser.ps1').Replace("'", "''")
+            $stubs = foreach ($name in 'Connect-MgGraph','Disconnect-MgGraph','Get-MgUser',
+                'Update-MgUser','Revoke-MgUserSignInSession','Get-MgUserLicenseDetail','Set-MgUserLicense',
+                'Connect-ExchangeOnline','Disconnect-ExchangeOnline','Set-Mailbox') {
+                $definition = (Get-Command $name -CommandType Function).Definition
+                "function $name { $definition }"
+            }
+            $command = @"
+`$ErrorActionPreference = 'Stop'
+function Import-Module { throw 'Unexpected module import' }
+$($stubs -join "`n")
+& '$path' -UserPrincipalName 'test@example.com' -ConvertToShared -WhatIf
+"@
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+            $shell = (Get-Process -Id $PID).Path
+            $output = & $shell -NoProfile -NonInteractive -EncodedCommand $encoded *>&1 | Out-String -Width 4096
+            $LASTEXITCODE | Should -Be 0
+            $steps = @('Block sign-in', 'Revoke sessions', 'Reset password', 'Convert mailbox to shared', 'Remove licenses')
+            foreach ($step in $steps) {
+                $output | Should -Match ('(?m)^What if:.*' + [regex]::Escape($step) + '.*test@example\.com')
+            }
+            [regex]::Matches($output, '(?m)^What if:').Count | Should -Be $steps.Count
+            $output.Trim() | Should -Match 'Preview for test@example\.com\. No changes were made\.$'
+        }
+
+        It "surfaces a failed user lookup during WhatIf" {
+            Mock Get-MgUser { throw 'Test user not found' }
+            $path = Join-Path $ScriptRoot 'scripts/Disable-DepartedUser.ps1'
+            { & $path -UserPrincipalName 'missing@example.com' -WhatIf } |
+                Should -Throw -ExpectedMessage 'Test user not found'
+        }
+
+        It "reports the optional mailbox conversion when it ran" {
+            Mock Import-Module {} -ParameterFilter { $Name -eq 'ExchangeOnlineManagement' }
+            Mock Update-MgUser {}
+            Mock Revoke-MgUserSignInSession { $true }
+            Mock Set-Mailbox {}
+            Mock Set-MgUserLicense {}
+            $path = Join-Path $ScriptRoot 'scripts/Disable-DepartedUser.ps1'
+            $output = (& $path -UserPrincipalName 'test@example.com' -ConvertToShared -Confirm:$false *>&1 | Out-String -Width 4096)
+            $output | Should -Match 'sign-in blocked, sessions revoked, password reset, mailbox converted to shared, licenses removed'
+            Should -Invoke Update-MgUser -Exactly -Times 2
+            Should -Invoke Revoke-MgUserSignInSession -Exactly -Times 1
+            Should -Invoke Set-Mailbox -Exactly -Times 1 -ParameterFilter { $Type -eq 'Shared' }
+            Should -Invoke Set-MgUserLicense -Exactly -Times 1
+        }
+
+        It "does not claim licenses were removed when the user had none" {
+            Mock Update-MgUser {}
+            Mock Revoke-MgUserSignInSession { $true }
+            Mock Get-MgUserLicenseDetail {}
+            Mock Set-MgUserLicense {}
+            $path = Join-Path $ScriptRoot 'scripts/Disable-DepartedUser.ps1'
+            $output = (& $path -UserPrincipalName 'test@example.com' -Confirm:$false *>&1 | Out-String -Width 4096)
+            $output | Should -Match 'sign-in blocked, sessions revoked, password reset'
+            $output | Should -Not -Match 'licenses removed|mailbox converted'
+            Should -Invoke Set-MgUserLicense -Exactly -Times 0
+        }
+
+        It "omits a step declined at a Confirm prompt" {
+            $path = (Join-Path $ScriptRoot 'scripts/Disable-DepartedUser.ps1').Replace("'", "''")
+            $stubs = foreach ($name in 'Connect-MgGraph','Disconnect-MgGraph','Get-MgUser',
+                'Update-MgUser','Revoke-MgUserSignInSession','Get-MgUserLicenseDetail','Set-MgUserLicense') {
+                $definition = (Get-Command $name -CommandType Function).Definition
+                "function $name { $definition }"
+            }
+            $command = ($stubs -join "`n") + "`n& '$path' -UserPrincipalName 'test@example.com' -Confirm"
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+            $shell = (Get-Process -Id $PID).Path
+            $output = 'n', 'a' | & $shell -NoProfile -EncodedCommand $encoded *>&1 | Out-String -Width 4096
+            $LASTEXITCODE | Should -Be 0
+            $output | Should -Match 'sessions revoked, password reset, licenses removed'
+            $output | Should -Not -Match 'sign-in blocked'
         }
 
         It "Get-MgUserLicenseDetail stub returns two SKU objects" {

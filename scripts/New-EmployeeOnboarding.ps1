@@ -4,18 +4,23 @@
     assign a license, add group memberships, and print a ticket-ready summary.
 
 .EXAMPLE
+    $password = Read-Host "Initial password" -AsSecureString
     .\New-EmployeeOnboarding.ps1 -DisplayName "Jane Doe" -UserPrincipalName jdoe@example.com `
+        -InitialPassword $password `
         -Department "Accounting" -JobTitle "Staff Accountant" -Groups "Accounting","All-Staff" -WhatIf
 
 .NOTES
     Requires the Microsoft.Graph module and a User Administrator role.
     Sanitized example — set $LicenseSku to your tenant's SKU (Get-MgSubscribedSku).
+    If InitialPassword is omitted, PowerShell prompts with hidden input.
+    Give the initial password to the user directly and keep it out of the ticket.
 #>
 
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)] [string]$DisplayName,
     [Parameter(Mandatory)] [string]$UserPrincipalName,
+    [Parameter(Mandatory)] [securestring]$InitialPassword,
     [string]$Department,
     [string]$JobTitle,
     [string[]]$Groups = @(),
@@ -25,15 +30,28 @@ param(
 
 Connect-MgGraph -Scopes "User.ReadWrite.All","Group.ReadWrite.All","Organization.Read.All" -NoWelcome
 
-# A reasonable temporary password the user must change at first sign-in.
-$tempPassword = -join ((48..57)+(65..90)+(97..122) | Get-Random -Count 14 | ForEach-Object {[char]$_})
 $mailNickname = ($UserPrincipalName -split "@")[0]
 
 if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Create M365 user")) {
-    $user = New-MgUser -DisplayName $DisplayName -UserPrincipalName $UserPrincipalName `
-        -MailNickname $mailNickname -AccountEnabled `
-        -Department $Department -JobTitle $JobTitle -UsageLocation $UsageLocation `
-        -PasswordProfile @{ Password = $tempPassword; ForceChangePasswordNextSignIn = $true }
+    try {
+        $user = & {
+            $ProgressPreference = 'SilentlyContinue'
+            New-MgUser -DisplayName $DisplayName -UserPrincipalName $UserPrincipalName `
+                -MailNickname $mailNickname -AccountEnabled `
+                -Department $Department -JobTitle $JobTitle -UsageLocation $UsageLocation `
+                -PasswordProfile @{
+                    Password = [System.Net.NetworkCredential]::new('', $InitialPassword).Password
+                    ForceChangePasswordNextSignIn = $true
+                } -ErrorAction Stop -Verbose:$false -Debug:$false 3>$null 4>$null 5>$null 6>$null
+        }
+    } catch {
+        try {
+            Disconnect-MgGraph -ErrorAction Stop *> $null
+        } catch {
+            # Keep the account creation message if disconnect also fails.
+        }
+        throw "Could not create the user. Check that the user name is not already taken, that you have the Graph permissions, and that the password meets the tenant policy. Then retry."
+    }
 
     # Assign license
     $sku = Get-MgSubscribedSku -All | Where-Object SkuPartNumber -eq $LicenseSku
@@ -54,9 +72,9 @@ if ($PSCmdlet.ShouldProcess($UserPrincipalName, "Create M365 user")) {
         Title       = $JobTitle
         License     = $LicenseSku
         Groups      = ($Groups -join ", ")
-        TempPassword= $tempPassword
         MustReset   = $true
     } | Format-List
+    Write-Host "Give the initial password to the user directly and keep it out of the ticket."
 }
 
 Disconnect-MgGraph | Out-Null
