@@ -401,6 +401,7 @@ Describe "New-EmployeeOnboarding.ps1 - helper logic" {
                     & $path -DisplayName 'Test User' -UserPrincipalName 'test@example.com' -InitialPassword $password
                 } catch {
                     $_
+                    $_.Exception.Message
                 }
             } *>&1 | Out-String -Width 4096
             $output | Should -Match ([regex]::Escape('Could not create the user. Check that the user name is not already taken, that you have the Graph permissions, and that the password meets the tenant policy. Then retry.'))
