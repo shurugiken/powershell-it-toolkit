@@ -1,6 +1,8 @@
 # powershell-it-toolkit
 
-Practical **PowerShell** for everyday IT support and **Microsoft 365 / Active Directory** administration — the kind of repetitive help-desk tasks worth automating so they're fast, consistent, and documented.
+## What it does
+
+PowerShell scripts for help desk work. Two handle **Microsoft 365** onboarding and offboarding through **Microsoft Entra ID**. The other three check a Windows PC's health, move the page file and clear caches.
 
 > ⚠️ Sanitized examples (`example.com`, placeholder OUs/groups). Test in a lab or with `-WhatIf` before running against production. Never commit credentials.
 
@@ -9,31 +11,31 @@ Practical **PowerShell** for everyday IT support and **Microsoft 365 / Active Di
 | Script | What it does |
 |---|---|
 | [`New-EmployeeOnboarding.ps1`](scripts/New-EmployeeOnboarding.ps1) | Creates a new user (Microsoft 365 + Entra ID), assigns a license, adds them to groups, and prints a summary for the ticket. |
-| [`Disable-DepartedUser.ps1`](scripts/Disable-DepartedUser.ps1) | Offboards a departing user: blocks sign-in, resets the password, revokes sessions, converts the mailbox to shared, and removes licenses. |
-| [`Get-SystemHealthReport.ps1`](scripts/Get-SystemHealthReport.ps1) | Triages a slow / freezing / out-of-space PC: memory-commit pressure, SMART disk health, volume space, page file, top consumers, and an event-log scan **filtered by source** — then prints a verdict. Read-only. |
+| [`Disable-DepartedUser.ps1`](scripts/Disable-DepartedUser.ps1) | Offboards a departing user: blocks sign-in, revokes sessions, resets the password, optionally converts the mailbox to shared with `-ConvertToShared`, and removes licenses. |
+| [`Get-SystemHealthReport.ps1`](scripts/Get-SystemHealthReport.ps1) | Triages a slow / freezing / out-of-space PC: memory-commit pressure, SMART disk health, volume space, page file, top consumers, and an event-log scan **filtered by source**, then prints a verdict. Read-only. |
 | [`Move-PageFile.ps1`](scripts/Move-PageFile.ps1) | Relocates/resizes the page file (e.g. off a full system SSD onto a data drive) to raise the commit ceiling and stop low-memory freezes. `-WhatIf` supported. |
 | [`Clear-WindowsCaches.ps1`](scripts/Clear-WindowsCaches.ps1) | Safely reclaims disk space (user temp + browser caches; no sign-outs). Reports space freed. `-WhatIf` supported. |
 
 ## Why
-Onboarding and offboarding are the two tasks a help-desk does constantly and where mistakes hurt most (an offboarded user who can still sign in is a security gap). Scripting them makes the process repeatable, auditable, and quick — and the output drops straight into a ticket.
+Onboarding and offboarding are the two tasks a help-desk does constantly and where mistakes hurt most (an offboarded user who can still sign in is a security gap). Scripting them makes the process repeatable, auditable, and quick, and the non-sensitive provisioning details can go into a ticket.
 
-The diagnostics scripts solve the other recurring ticket — "my computer is slow / freezes" — with evidence instead of guesses. One detail worth calling out: `Get-SystemHealthReport.ps1` scans the event log by **source**, not by ID alone, because many benign events share an ID with serious ones (ID 55 is "NTFS corruption" from the *Ntfs* source but "processor power capabilities" from *Kernel-Processor-Power*). ID-only filtering can turn a perfectly healthy machine into a fake "132 disk corruptions" — filtering by source avoids that false alarm and points you at the real cause (usually memory pressure, not the disk).
+The diagnostics scripts solve the other recurring ticket ("my computer is slow / freezes") with evidence instead of guesses. One detail worth calling out: `Get-SystemHealthReport.ps1` scans the event log by **source**, not by ID alone, because many benign events share an ID with serious ones (ID 55 is "NTFS corruption" from the *Ntfs* source but "processor power capabilities" from *Kernel-Processor-Power*). ID-only filtering can turn a perfectly healthy machine into a fake "132 disk corruptions". Filtering by source avoids that false alarm and points you at the real cause (usually memory pressure, not the disk).
 
 ## Requirements
-- PowerShell 5.1+ / 7+
-- `Microsoft.Graph` module (`Install-Module Microsoft.Graph -Scope CurrentUser`) for the M365 scripts
+- PowerShell 5.1 or 7. Use Windows PowerShell 5.1 for `Move-PageFile.ps1`.
+- `Microsoft.Graph` module (`Install-Module Microsoft.Graph -Scope CurrentUser`) for the M365 scripts. `-ConvertToShared` also needs `ExchangeOnlineManagement`.
 - Appropriate admin role (User Administrator / Exchange Administrator) for the M365 scripts
 - The diagnostics scripts need **no extra modules**; `Move-PageFile.ps1` requires an elevated session, the other two run as a standard user
 
 ## Run safely
-Every script supports `-WhatIf` where it makes changes. Start there:
+Every script that makes changes supports `-WhatIf`. Start there. The offboarding preview signs in to Graph to check the user name, lists the planned steps and ends with `Preview for <user>. No changes were made.`
 ```powershell
 .\scripts\Disable-DepartedUser.ps1 -UserPrincipalName jdoe@example.com -WhatIf
 ```
 
 ## Example output
 
-All samples below are **illustrative** — generated from realistic values to show the format the scripts actually produce. Real output reflects the machine or tenant it runs against.
+All samples below are **illustrative** (generated from realistic values to show the format the scripts actually produce). Real output reflects the machine or tenant it runs against.
 
 ---
 
@@ -83,16 +85,18 @@ Commit charge:        18.4 / 24.0 GB  (77% of commit limit)
   * No single dominant issue detected in this window.
 ```
 
-> The `C:` volume flagged `! low` because it is below 15% free. No memory-pressure events were found, so the VERDICT stays clean — this is a space problem, not a RAM problem.
+> The `C:` volume flagged `! low` because it is below 15% free. No memory-pressure events were found, so the VERDICT stays clean. This is a space problem, not a RAM problem.
 
 ---
 
 ### `New-EmployeeOnboarding.ps1` (illustrative)
 
 ```powershell
+$password = Read-Host "Initial password" -AsSecureString
 .\scripts\New-EmployeeOnboarding.ps1 `
     -DisplayName "Jane Doe" `
     -UserPrincipalName jdoe@example.com `
+    -InitialPassword $password `
     -Department "Accounting" `
     -JobTitle "Staff Accountant" `
     -Groups "Accounting","All-Staff"
@@ -101,17 +105,18 @@ Commit charge:        18.4 / 24.0 GB  (77% of commit limit)
 ```
 --- Onboarding summary (paste into the ticket) ---
 
-Name         : Jane Doe
-UPN          : jdoe@example.com
-Department   : Accounting
-Title        : Staff Accountant
-License      : ENTERPRISEPACK
-Groups       : Accounting, All-Staff
-TempPassword : rK7mNq3BvXpL2w
-MustReset    : True
+Name       : Jane Doe
+UPN        : jdoe@example.com
+Department : Accounting
+Title      : Staff Accountant
+License    : ENTERPRISEPACK
+Groups     : Accounting, All-Staff
+MustReset  : True
+
+Give the initial password to the user directly and keep it out of the ticket.
 ```
 
-The `Format-List` block is designed to be copied directly into the help-desk ticket so there is a clean audit record of exactly what was provisioned.
+The summary has no password in it, so you can paste it into the ticket as is. If you leave out `-InitialPassword`, PowerShell asks for it with hidden input.
 
 ---
 
@@ -126,4 +131,16 @@ The `Format-List` block is designed to be copied directly into the help-desk tic
 Freed: 3 241 MB   |   C:: 14.6 GB free
 ```
 
-Locked files (held open by a running browser) are skipped silently — close Chrome and Edge first to maximise the reclaim.
+Locked files (held open by a running browser) are skipped silently. Close Chrome and Edge first to maximise the reclaim.
+
+## Current limitations
+
+- Onboarding looks up the license after it creates the account. If the tenant does not have that license, the account exists without one and the summary still lists it.
+- `Move-PageFile.ps1` checks that the target drive exists. It does not check for enough free space.
+- `Clear-WindowsCaches.ps1` only covers the current user's temp folder and the default Chrome and Edge profiles.
+- The health report lists drive space, but its final verdict ignores it. A nearly full drive can still end in "No single dominant issue".
+
+## What's next
+
+- Check `-LicenseSku` before creating the account and stop if the tenant lacks it.
+- Count a nearly full drive in the health report's verdict.
